@@ -9,6 +9,8 @@ import time
 import sys
 import json
 import base64
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 
@@ -33,7 +35,6 @@ from dotenv import load_dotenv
 from tqdm import tqdm
 from gspread.utils import rowcol_to_a1
 from collections import defaultdict
-from email.utils import parsedate_to_datetime
 
 if __name__ == "__main__":
     log("Python dependencies loaded. Loading .env configuration...")
@@ -650,118 +651,268 @@ TARGET_STATUS_NAME_SET = {normalize_project_status(status) for status in TARGET_
 WORKED_CHARTER_STATUS_SET = {"active", "inactive", "offboarded"}
 
 
-WORQCIRCLE_PAGE_SIZE = 100
-WORQCIRCLE_REQUEST_TIMEOUT = (10, 60)  # connect timeout, read timeout
-WORQCIRCLE_MAX_ATTEMPTS = 3  # initial request plus two retries
-WORQCIRCLE_PAGE_DELAY = 0.25
-WORQCIRCLE_RETRY_STATUSES = {429, 500, 502, 503, 504}
+def _read_worqcircle_page_size():
+    raw = os.getenv("WORQCIRCLE_PAGE_SIZE", "").strip()
+    if not raw:
+        return 10
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"WORQCIRCLE_PAGE_SIZE must be an integer, got {raw!r}")
+    if not 10 <= value <= 100:
+        # 250 is rejected by the server ("Exceeded memory limit for $group or $lookup").
+        raise ValueError(f"WORQCIRCLE_PAGE_SIZE must be between 10 and 100, got {value}")
+    return value
 
 
-def worqcircle_retry_delay(response, attempt):
-    delay = 2 * (2 ** (attempt - 1))
-    retry_after = response.headers.get("Retry-After") if response is not None else None
-    if retry_after:
-        try:
-            server_delay = float(retry_after)
-        except (TypeError, ValueError):
-            try:
-                retry_date = parsedate_to_datetime(retry_after)
-                if retry_date.tzinfo is None:
-                    retry_date = retry_date.replace(tzinfo=timezone.utc)
-                server_delay = (retry_date - datetime.now(timezone.utc)).total_seconds()
-            except (TypeError, ValueError, OverflowError):
-                server_delay = 0
-        delay = max(delay, server_delay)
-    return delay
+WORQCIRCLE_PAGE_SIZE = _read_worqcircle_page_size()  # default 10; set WORQCIRCLE_PAGE_SIZE to 10-100 to override
+WORQCIRCLE_MIN_PAGE_SIZE = 10  # smallest request size before a failing request is retried as is
+WORQCIRCLE_WORKERS = 2  # 8+ parallel requests cause 504 gateway timeouts
+WORQCIRCLE_REQUEST_TIMEOUT = 90  # seconds, connect and read combined
+WORQCIRCLE_RETRY_ROUNDS = 6  # at least 6 retry rounds
+WORQCIRCLE_STATUS_FILTERS = list(TARGET_STATUS_NAMES)  # server-side project_status filter, one fetch per status
 
 
-def request_worqcircle_page(skip, limit, page):
-    """Retry transient failures on the same page without advancing the offset."""
-    for attempt in range(1, WORQCIRCLE_MAX_ATTEMPTS + 1):
-        request_started = time.monotonic()
-        log(
-            f"Worqcircle: page {page}, attempt {attempt}/{WORQCIRCLE_MAX_ATTEMPTS} "
-            f"(skip={skip}, limit={limit}; connect timeout=10s, read timeout=60s); waiting for API..."
+class WorqcircleFetchError(RuntimeError):
+    """Worqcircle data could not be fetched completely. Raised before any sheet write."""
+
+
+class WorqcircleKeyRejected(WorqcircleFetchError):
+    """HTTP 401/403: the API key is rejected. Never retried."""
+
+
+class WorqcircleRetryable(Exception):
+    """A request failed in a way that should be retried (split and retried by the caller)."""
+
+
+def worqcircle_retry_sleep(round_number):
+    """Sleep before retry round N: 2s, 4s, then 6s (capped)."""
+    return min(2 * round_number, 6)
+
+
+def _worqcircle_request(skip, limit, project_status):
+    """One GET request. Returns (batch, total). Raises WorqcircleKeyRejected or WorqcircleRetryable."""
+    started = time.monotonic()
+    try:
+        response = requests.get(
+            f"{WORQCIRCLE_API_ENDPOINT}/api/v1/project-drawer/external/analytics",
+            headers={"x-api-key": WORQCIRCLE_API_KEY, "Accept": "application/json"},
+            params={"limit": limit, "skip": skip, "project_status": project_status},
+            timeout=WORQCIRCLE_REQUEST_TIMEOUT,
         )
-        response = None
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+        raise WorqcircleRetryable(f"{type(exc).__name__}")
+
+    status = response.status_code
+    elapsed = time.monotonic() - started
+    if status in (401, 403):
+        raise WorqcircleKeyRejected(f"API key rejected (HTTP {status}); check WORQCIRCLE_API_KEY. Not retrying.")
+    log(f"Worqcircle: status={project_status} skip={skip} limit={limit} -> HTTP {status} in {elapsed:.1f}s.")
+    if status != 200:
+        raise WorqcircleRetryable(f"HTTP {status}")
+    try:
+        payload = response.json()
+    except ValueError:
+        raise WorqcircleRetryable("HTTP 200 with invalid JSON")
+    batch = payload.get("projectDrawers") if isinstance(payload, dict) else None
+    if not isinstance(batch, list):
+        raise WorqcircleRetryable("HTTP 200 without a projectDrawers list")
+    total = payload.get("filteredTotalCount")
+    if total is None:
+        total = payload.get("count")
+    return batch, total
+
+
+def _split_worqcircle_range(cursor, end, reason):
+    """Split a failed range into two smaller requests, or keep it as is at the minimum size."""
+    remaining = end - cursor
+    if remaining >= 2 * WORQCIRCLE_MIN_PAGE_SIZE:
+        half = remaining // 2
+        children = [(cursor, half), (cursor + half, remaining - half)]
+        log(f"Worqcircle: skip={cursor} limit={remaining} failed ({reason}); split into "
+            f"skip={cursor} limit={half} and skip={cursor + half} limit={remaining - half}.")
+    else:
+        children = [(cursor, remaining)]
+        log(f"Worqcircle: skip={cursor} limit={remaining} failed ({reason}); at minimum size, retrying as is.")
+    return children
+
+
+class _WorqcircleRun:
+    """Shared state for one fetch: results by absolute index, the total, and an abort flag."""
+
+    def __init__(self, project_status):
+        self.project_status = project_status
+        self.lock = threading.Lock()
+        self.abort = threading.Event()
+        self.total = None
+        self.by_index = {}
+
+    def note_total(self, total):
+        if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+            raise WorqcircleFetchError(f"Invalid Worqcircle total: {total!r}")
+        with self.lock:
+            if self.total is None:
+                self.total = total
+                log(f"Worqcircle: total projects reported by API: {total}.")
+            elif total != self.total:
+                log(f"Worqcircle: API total changed from {self.total} to {total} during fetch; keeping {self.total}.")
+
+    def fetched_count(self):
+        with self.lock:
+            if self.total is None:
+                return 0
+            return sum(1 for index in self.by_index if index < self.total)
+
+
+def _run_worqcircle_item(run, skip, limit):
+    """Fetch [skip, skip+limit). Returns failed sub-ranges to retry in the next round."""
+    cursor = skip
+    end = skip + limit
+    while cursor < end:
+        if run.abort.is_set():
+            return []
+        if run.total is not None and cursor >= run.total:
+            break
         try:
-            response = requests.get(
-                f"{WORQCIRCLE_API_ENDPOINT}/api/v1/project-drawer/external/analytics",
-                headers={"x-api-key": WORQCIRCLE_API_KEY, "Accept": "application/json"},
-                params={"limit": limit, "skip": skip},
-                timeout=WORQCIRCLE_REQUEST_TIMEOUT,
-            )
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
-            reason = type(exc).__name__
-            if attempt == WORQCIRCLE_MAX_ATTEMPTS:
-                log(f"Worqcircle: page {page} failed after {attempt} attempts ({reason}); stopping before sheet updates.")
-                raise
+            batch, total = _worqcircle_request(cursor, end - cursor, run.project_status)
+        except WorqcircleKeyRejected:
+            run.abort.set()
+            raise
+        except WorqcircleRetryable as exc:
+            return _split_worqcircle_range(cursor, end, str(exc))
+        run.note_total(total)
+        if not batch:
+            if run.total is not None and cursor < run.total:
+                return _split_worqcircle_range(cursor, end, "empty page before the reported total")
+            break
+        for offset, project in enumerate(batch):
+            run.by_index[cursor + offset] = project
+        cursor += len(batch)  # the server may return fewer rows than requested
+        log(f"Worqcircle: progress {run.fetched_count()}/{run.total if run.total is not None else 'unknown'} fetched.")
+    return []
+
+
+def _plan_worqcircle_ranges(indices, size):
+    """Group sorted indices into contiguous (skip, limit) requests of at most `size`."""
+    ranges = []
+    indices = sorted(indices)
+    start = None
+    previous = None
+    for index in indices:
+        if start is None:
+            start = previous = index
+        elif index == previous + 1:
+            previous = index
         else:
-            log(f"Worqcircle: page {page} HTTP {response.status_code} received in {time.monotonic() - request_started:.1f}s.")
-            if response.status_code not in WORQCIRCLE_RETRY_STATUSES:
-                response.raise_for_status()
-                return response
-            reason = f"HTTP {response.status_code}"
-            if attempt == WORQCIRCLE_MAX_ATTEMPTS:
-                log(f"Worqcircle: page {page} failed after {attempt} attempts ({reason}); stopping before sheet updates.")
-                response.raise_for_status()
-        delay = worqcircle_retry_delay(response, attempt)
-        if response is not None:
-            response.close()
-        # Avoid tying up the scheduled run for an excessive server cooldown.
-        # Abort rather than retry earlier than Retry-After permits.
-        if delay > 300:
-            raise RuntimeError(f"Worqcircle requests a cooldown of {delay:.0f}s; stopping. Retry later.")
-        log(f"Worqcircle: {reason}; retrying SAME page {page} in {delay:.1f}s...")
-        time.sleep(delay)
+            ranges.append((start, previous + 1))
+            start = previous = index
+    if start is not None:
+        ranges.append((start, previous + 1))
+    planned = []
+    for run_start, run_end in ranges:
+        for skip in range(run_start, run_end, size):
+            planned.append((skip, min(size, run_end - skip)))
+    return planned
+
+
+def _dedupe_worqcircle_projects(run):
+    """Last record wins per _id; records without _id are dropped; only indices below total count."""
+    unique = {}
+    dropped = 0
+    with run.lock:
+        items = sorted((i, p) for i, p in run.by_index.items() if i < run.total)
+    for _, project in items:
+        if not isinstance(project, dict) or not project.get("_id"):
+            dropped += 1
+            continue
+        unique[project["_id"]] = project
+    return list(unique.values()), dropped
+
+
+def _fetch_worqcircle_status(project_status):
+    """Fetch every analytics page for one project_status. Raises WorqcircleFetchError before any sheet write if incomplete."""
+    started = time.monotonic()
+    page_size = WORQCIRCLE_PAGE_SIZE
+    log(f"Worqcircle: fetch start for status={project_status}; page size={page_size}, workers={WORQCIRCLE_WORKERS}, "
+        f"timeout={WORQCIRCLE_REQUEST_TIMEOUT}s, retry rounds={WORQCIRCLE_RETRY_ROUNDS}.")
+
+    run = _WorqcircleRun(project_status)
+    pending = [(0, page_size)]  # first request alone: it provides the total
+    is_retry_pass = False
+    retry_rounds = 0
+
+    while True:
+        if not pending:
+            if run.total is None:
+                raise WorqcircleFetchError("Worqcircle returned no total; cannot validate the fetch.")
+            projects, dropped = _dedupe_worqcircle_projects(run)
+            if len(projects) == run.total:
+                break
+            log(f"Worqcircle: validation mismatch; unique={len(projects)} total={run.total} "
+                f"(dropped {dropped} record(s) without _id).")
+            missing = [i for i in range(run.total) if i not in run.by_index]
+            if missing:
+                log(f"Worqcircle: re-fetching {len(missing)} missing project position(s).")
+                pending = _plan_worqcircle_ranges(missing, page_size)
+            else:
+                log("Worqcircle: all positions present but records shifted; re-fetching the full range.")
+                pending = _plan_worqcircle_ranges(range(run.total), page_size)
+            is_retry_pass = True
+
+        if is_retry_pass:
+            retry_rounds += 1
+            pending_text = ", ".join(f"skip={skip}/limit={limit}" for skip, limit in sorted(pending)[:20])
+            if retry_rounds > WORQCIRCLE_RETRY_ROUNDS:
+                raise WorqcircleFetchError(
+                    f"Worqcircle fetch incomplete after {WORQCIRCLE_RETRY_ROUNDS} retry rounds "
+                    f"({len(pending)} request(s) still pending: {pending_text}); no data was written."
+                )
+            delay = worqcircle_retry_sleep(retry_rounds)
+            log(f"Worqcircle: retry round {retry_rounds}/{WORQCIRCLE_RETRY_ROUNDS}: "
+                f"{len(pending)} request(s) pending ({pending_text}); sleeping {delay}s first.")
+            time.sleep(delay)
+
+        log(f"Worqcircle: running {len(pending)} request(s) with {WORQCIRCLE_WORKERS} worker(s).")
+        followups = []
+        executor = ThreadPoolExecutor(max_workers=WORQCIRCLE_WORKERS)
+        try:
+            futures = [executor.submit(_run_worqcircle_item, run, skip, limit) for skip, limit in pending]
+            for future in as_completed(futures):
+                followups.extend(future.result())  # re-raises WorqcircleKeyRejected
+        except BaseException:
+            run.abort.set()
+            raise
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+
+        covered_by_followups = set()
+        for skip, limit in followups:
+            covered_by_followups.update(range(skip, skip + limit))
+        if run.total is None:
+            pending = followups
+        else:
+            with run.lock:
+                have = set(run.by_index)
+            missing = [i for i in range(run.total) if i not in have and i not in covered_by_followups]
+            pending = followups + _plan_worqcircle_ranges(missing, page_size)
+        is_retry_pass = bool(followups)
+
+    elapsed = time.monotonic() - started
+    projects, dropped = _dedupe_worqcircle_projects(run)
+    log(f"Worqcircle summary: status={project_status} fetched={len(projects)} total={run.total} "
+        f"dropped_without_id={dropped} duration={elapsed:.1f}s retry_rounds_used={retry_rounds}.")
+    return projects
 
 
 def fetch_worqcircle_projects():
-    """Read every analytics page; fail before sheet writes on incomplete responses."""
-    projects = []
-    seen_ids = set()
-    skip = 0
-    limit = WORQCIRCLE_PAGE_SIZE
-    started = time.monotonic()
-    page = 0
-    log(f"Worqcircle: fetching up to {limit} projects per request; page pause={WORQCIRCLE_PAGE_DELAY:.2f}s.")
-    while True:
-        page += 1
-        if page > 1:
-            log(f"Worqcircle: pacing requests; waiting {WORQCIRCLE_PAGE_DELAY:.2f}s before next page...")
-            time.sleep(WORQCIRCLE_PAGE_DELAY)
-        response = request_worqcircle_page(skip, limit, page)
-        payload = response.json()
-        if not isinstance(payload, dict) or not isinstance(payload.get("projectDrawers"), list):
-            raise ValueError("Invalid Worqcircle response: expected projectDrawers list")
-        batch = payload["projectDrawers"]
-        total = payload.get("filteredTotalCount", payload.get("count"))
-        if total is not None and (not isinstance(total, int) or total < 0):
-            raise ValueError("Invalid Worqcircle project count")
-        if not batch:
-            if total is not None and skip < total:
-                raise ValueError("Worqcircle pagination ended before all projects were fetched")
-            break
-        for project in batch:
-            if not isinstance(project, dict) or not project.get("_id") or not project.get("project_drawer_name"):
-                raise ValueError("Invalid Worqcircle project: missing ID or name")
-            if project["_id"] in seen_ids:
-                raise ValueError("Worqcircle pagination returned a duplicate project")
-            seen_ids.add(project["_id"])
-        projects.extend(batch)
-        skip += len(batch)
-        log(f"Worqcircle: page {page} parsed; {len(batch)} projects received, {skip}/{total if total is not None else 'unknown'} fetched ({time.monotonic() - started:.1f}s elapsed).")
-        if total is not None and skip >= total:
-            break
-        if total is not None:
-            # Use actual batch size: the API may cap the requested limit.
-            remaining_pages = (max(0, total - skip) + len(batch) - 1) // len(batch)
-            average_page_seconds = (time.monotonic() - started) / page
-            eta = remaining_pages * (average_page_seconds + WORQCIRCLE_PAGE_DELAY)
-            log(f"Worqcircle: approximately {remaining_pages} requests left; estimated fetch time remaining {eta / 60:.1f} minutes at current speed.")
-        # Without a total, continue until an empty page, even after a short page.
-    log(f"✅ Total Worqcircle projects fetched: {len(projects)}")
-    return projects
+    """Fetch projects for each target status (server-side filter), merged and deduped by _id."""
+    merged = {}
+    for project_status in WORQCIRCLE_STATUS_FILTERS:
+        projects = _fetch_worqcircle_status(project_status)
+        for project in projects:
+            merged[project["_id"]] = project
+    log(f"Worqcircle: {len(merged)} unique project(s) across {len(WORQCIRCLE_STATUS_FILTERS)} status filter(s).")
+    return list(merged.values())
 
 
 def build_charter_activity_report(status_map, name_map):

@@ -1,3 +1,5 @@
+import os
+import threading
 import unittest
 from unittest.mock import Mock, patch
 import requests
@@ -12,91 +14,175 @@ def project(identifier='one'):
     }
 
 
-def response(payload):
-    result = Mock(status_code=200, headers={})
+def response(payload, status=200):
+    result = Mock(status_code=status, headers={})
     result.json.return_value = payload
     return result
 
 
-class MigrationTests(unittest.TestCase):
+def serve(projects, count_key='filteredTotalCount', page_cap=None):
+    """Fake API: applies the project_status filter, then slices by skip/limit (optionally capping the page size)."""
+    def handler(*args, **kwargs):
+        params = kwargs['params']
+        matching = [item for item in projects if item.get('project_status') == params.get('project_status')]
+        skip, limit = params['skip'], params['limit']
+        if page_cap is not None:
+            limit = min(limit, page_cap)
+        return response({'projectDrawers': matching[skip:skip + limit], count_key: len(matching)})
+    return handler
+
+
+class WorqcircleFetchTests(unittest.TestCase):
     def setUp(self):
         sleep = patch.object(report.time, 'sleep')
         self.sleep = sleep.start()
         self.addCleanup(sleep.stop)
 
-    def test_timeout_retries_same_page_with_longer_timeout(self):
-        with patch.object(report.requests, 'get', side_effect=[
-            requests.exceptions.ReadTimeout(),
-            response({'projectDrawers': [project()], 'count': 1}),
-        ]) as get:
+    def test_request_uses_90_second_timeout_page_size_10_and_status_filter(self):
+        with patch.object(report.requests, 'get', side_effect=serve([project()])) as get:
             self.assertEqual(len(report.fetch_worqcircle_projects()), 1)
-            self.assertEqual(get.call_args_list[0].kwargs['params'], get.call_args_list[1].kwargs['params'])
-            self.assertEqual(get.call_args.kwargs['timeout'], (10, 60))
-            self.sleep.assert_called_once_with(2)
-
-    def test_rate_limit_respects_retry_after(self):
-        limited = Mock(status_code=429, headers={'Retry-After': '25'})
-        with patch.object(report.requests, 'get', side_effect=[limited, response({'projectDrawers': [], 'count': 0})]):
-            self.assertEqual(report.fetch_worqcircle_projects(), [])
-            self.sleep.assert_called_once_with(25)
-            limited.close.assert_called_once()
-
-    def test_server_failure_retries_but_forbidden_does_not(self):
-        server_error = Mock(status_code=503, headers={})
-        with patch.object(report.requests, 'get', side_effect=[server_error, response({'projectDrawers': [], 'count': 0})]) as get:
-            report.fetch_worqcircle_projects()
-            self.assertEqual(get.call_count, 2)
-        forbidden = Mock(status_code=403, headers={})
-        forbidden.raise_for_status.side_effect = requests.HTTPError('Forbidden')
-        with patch.object(report.requests, 'get', return_value=forbidden) as get:
-            with self.assertRaises(requests.HTTPError):
-                report.fetch_worqcircle_projects()
-            get.assert_called_once()
-
-    def test_retry_exhaustion_stops_before_google_access(self):
-        with patch.object(report, 'load_runtime_config'), patch.object(report, 'authenticate_google') as auth, patch.object(report.requests, 'get', side_effect=requests.exceptions.ReadTimeout()) as get:
-            with self.assertRaises(requests.exceptions.ReadTimeout):
-                report.main()
-            self.assertEqual(get.call_count, 3)
-            self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2, 4])
-            auth.assert_not_called()
-
-    def test_retry_after_http_date(self):
-        from datetime import datetime, timezone
-        limited = Mock(headers={'Retry-After': 'Tue, 17 Nov 2026 06:01:00 GMT'})
-        with patch.object(report, 'datetime') as clock:
-            clock.now.return_value = datetime(2026, 11, 17, 6, 0, 0, tzinfo=timezone.utc)
-            self.assertEqual(report.worqcircle_retry_delay(limited, 1), 60)
-
-    def test_long_server_cooldown_aborts_instead_of_retrying_early(self):
-        limited = Mock(status_code=429, headers={'Retry-After': '600'})
-        with patch.object(report.requests, 'get', return_value=limited) as get:
-            with self.assertRaises(RuntimeError):
-                report.fetch_worqcircle_projects()
-            get.assert_called_once()
+            for call in get.call_args_list:
+                self.assertEqual(call.kwargs['timeout'], 90)
+                self.assertEqual(call.kwargs['params']['limit'], 10)
+            self.assertEqual(
+                [call.kwargs['params']['project_status'] for call in get.call_args_list],
+                report.WORQCIRCLE_STATUS_FILTERS,
+            )
             self.sleep.assert_not_called()
 
-    def test_2222_projects_need_23_requests(self):
-        projects = [project(str(index)) for index in range(2222)]
-        def serve_page(*args, **kwargs):
-            params = kwargs['params']
-            self.assertEqual(params['limit'], 100)
-            return response({'projectDrawers': projects[params['skip']:params['skip'] + params['limit']], 'count': len(projects)})
-        with patch.object(report.requests, 'get', side_effect=serve_page) as get:
-            self.assertEqual(len(report.fetch_worqcircle_projects()), 2222)
-            self.assertEqual(get.call_count, 23)
-            self.assertEqual(get.call_args.kwargs['params']['skip'], 2200)
-        self.assertEqual(len(self.sleep.call_args_list), 22)
-        self.assertAlmostEqual(sum(call.args[0] for call in self.sleep.call_args_list), 5.5)
+    def test_timeout_retries_same_small_window_after_2s(self):
+        projects = [project('one'), project('two')]
+        failed_once = []
 
-    def test_server_page_cap_does_not_skip_projects(self):
+        def handler(*args, **kwargs):
+            if not failed_once:
+                failed_once.append(True)
+                raise requests.exceptions.ReadTimeout()
+            return serve(projects)(*args, **kwargs)
+
+        with patch.object(report.requests, 'get', side_effect=handler) as get:
+            self.assertEqual(len(report.fetch_worqcircle_projects()), 2)
+            params = [call.kwargs['params'] for call in get.call_args_list]
+            self.assertEqual(params[0], params[1])  # 10 rows is already the minimum, so retried as is
+        self.sleep.assert_called_once_with(2)
+
+    def test_429_and_5xx_are_retried_but_401_and_403_are_not(self):
+        for status in (429, 500, 503):
+            calls = []
+
+            def handler(*args, **kwargs):
+                calls.append(kwargs['params'])
+                if len(calls) == 1:
+                    return response({}, status=status)
+                return response({'projectDrawers': [], 'count': 0})
+
+            with self.subTest(status=status), patch.object(report.requests, 'get', side_effect=handler):
+                self.assertEqual(report.fetch_worqcircle_projects(), [])
+                self.assertEqual(calls[0], calls[1])  # same window retried
+                self.sleep.assert_called_with(2)
+                self.sleep.reset_mock()
+
+        for status in (401, 403):
+            with self.subTest(status=status), patch.object(report.requests, 'get', return_value=response({}, status=status)) as get:
+                with self.assertRaisesRegex(report.WorqcircleKeyRejected, 'API key rejected'):
+                    report.fetch_worqcircle_projects()
+                get.assert_called_once()
+
+    def test_non_200_and_missing_project_list_are_retried(self):
+        projects = [project()]
+        calls = []
+        healthy = serve(projects)
+
+        def handler(*args, **kwargs):
+            calls.append(kwargs['params'])
+            if len(calls) == 1:
+                return response({'projectDrawers': projects, 'count': 1}, status=404)
+            if len(calls) == 2:
+                return response({'unexpected': True})
+            return healthy(*args, **kwargs)
+
+        with patch.object(report.requests, 'get', side_effect=handler):
+            self.assertEqual(len(report.fetch_worqcircle_projects()), 1)
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertTrue(self.sleep.called)
+
+    def test_retry_rounds_sleep_2_4_then_6_capped_and_then_fail(self):
+        with patch.object(report.requests, 'get', side_effect=requests.exceptions.ConnectionError()):
+            with self.assertRaises(report.WorqcircleFetchError):
+                report.fetch_worqcircle_projects()
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2, 4, 6, 6, 6, 6])
+
+    def test_2222_projects_need_223_requests_without_retries(self):
+        projects = [project(str(index)) for index in range(2222)]
+        with patch.object(report.requests, 'get', side_effect=serve(projects)) as get:
+            self.assertEqual(len(report.fetch_worqcircle_projects()), 2222)
+            # 223 requests for the 2222 in-Progress projects, plus one empty request for each other status.
+            self.assertEqual(get.call_count, 223 + len(report.WORQCIRCLE_STATUS_FILTERS) - 1)
+            self.assertIn(2220, [call.kwargs['params']['skip'] for call in get.call_args_list])
+        self.sleep.assert_not_called()
+
+    def test_server_page_cap_is_refilled_without_skipping_projects(self):
         projects = [project(str(index)) for index in range(61)]
-        def serve_page(*args, **kwargs):
-            skip = kwargs['params']['skip']
-            return response({'projectDrawers': projects[skip:skip + 25], 'count': len(projects)})
-        with patch.object(report.requests, 'get', side_effect=serve_page) as get:
+        with patch.object(report.requests, 'get', side_effect=serve(projects, page_cap=4)) as get:
             self.assertEqual(len(report.fetch_worqcircle_projects()), 61)
-            self.assertEqual([call.kwargs['params']['skip'] for call in get.call_args_list], [0, 25, 50])
+            skips = [call.kwargs['params']['skip'] for call in get.call_args_list if call.kwargs['params']['project_status'] == 'in-Progress']
+            self.assertEqual(skips[:3], [0, 4, 8])
+        self.sleep.assert_not_called()
+
+    def test_zero_total_finishes_cleanly_with_one_request_per_status(self):
+        with patch.object(report.requests, 'get', side_effect=serve([])) as get:
+            self.assertEqual(report.fetch_worqcircle_projects(), [])
+            self.assertEqual(get.call_count, len(report.WORQCIRCLE_STATUS_FILTERS))
+
+    def test_invalid_total_fails(self):
+        for bad in (-1, 'many', 1.5):
+            with self.subTest(total=bad), patch.object(report.requests, 'get', return_value=response({'projectDrawers': [], 'filteredTotalCount': bad})):
+                with self.assertRaises(report.WorqcircleFetchError):
+                    report.fetch_worqcircle_projects()
+
+    def test_falls_back_to_count_when_filtered_total_missing(self):
+        projects = [project('one'), project('two')]
+        with patch.object(report.requests, 'get', side_effect=serve(projects, count_key='count')):
+            self.assertEqual(len(report.fetch_worqcircle_projects()), 2)
+
+    def test_duplicates_never_reach_the_sheet_and_fail_after_retry_rounds(self):
+        # Two records share an _id, so the unique count can never match the total of 3.
+        projects = [project('a'), project('a'), project('b')]
+        with patch.object(report.requests, 'get', side_effect=serve(projects)):
+            with self.assertRaisesRegex(report.WorqcircleFetchError, 'retry rounds'):
+                report.fetch_worqcircle_projects()
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2, 4, 6, 6, 6, 6])
+
+    def test_records_without_id_count_against_the_total(self):
+        projects = [project('a'), {'project_drawer_name': 'no id', 'project_status': 'in-Progress'}]
+        with patch.object(report.requests, 'get', side_effect=serve(projects)):
+            with self.assertRaises(report.WorqcircleFetchError):
+                report.fetch_worqcircle_projects()
+
+    def test_page_size_env_validation(self):
+        with patch.dict(os.environ, {'WORQCIRCLE_PAGE_SIZE': '50'}):
+            self.assertEqual(report._read_worqcircle_page_size(), 50)
+        with patch.dict(os.environ, {'WORQCIRCLE_PAGE_SIZE': ''}):
+            self.assertEqual(report._read_worqcircle_page_size(), 10)
+        for bad in ('250', '5', 'abc'):
+            with self.subTest(value=bad), patch.dict(os.environ, {'WORQCIRCLE_PAGE_SIZE': bad}):
+                with self.assertRaises(ValueError):
+                    report._read_worqcircle_page_size()
+
+    def test_worker_count_is_two(self):
+        self.assertEqual(report.WORQCIRCLE_WORKERS, 2)
+
+    def test_retry_exhaustion_stops_before_google_access(self):
+        with patch.object(report, 'load_runtime_config'), patch.object(report, 'authenticate_google') as auth, patch.object(report.requests, 'get', side_effect=requests.exceptions.ReadTimeout()):
+            with self.assertRaises(report.WorqcircleFetchError):
+                report.main()
+            auth.assert_not_called()
+
+    def test_auth_failure_propagates_from_main(self):
+        with patch.object(report, 'load_runtime_config'), patch.object(report, 'authenticate_google') as auth, patch.object(report.requests, 'get', return_value=response({}, status=401)):
+            with self.assertRaisesRegex(report.WorqcircleKeyRejected, 'API key rejected'):
+                report.main()
+            auth.assert_not_called()
 
     def test_actual_worqcircle_target_statuses(self):
         for status in ('project-received', 'in-Progress', 'pending-schedule-approval'):
@@ -112,30 +198,6 @@ class MigrationTests(unittest.TestCase):
             'Ticket Status': 'project-completed', 'Charter Team Status': 'Active',
             'Engagement (today)': 'Active',
         }), 'Worked')
-
-    def test_pagination_uses_total_not_short_page(self):
-        with patch.object(report.requests, 'get', side_effect=[
-            response({'projectDrawers': [project('one')], 'filteredTotalCount': 2}),
-            response({'projectDrawers': [project('two')], 'filteredTotalCount': 2}),
-        ]) as get:
-            self.assertEqual(len(report.fetch_worqcircle_projects()), 2)
-            self.assertEqual(get.call_args_list[1].kwargs['params']['skip'], 1)
-
-    def test_incomplete_or_repeated_pages_fail(self):
-        for second in ([], [project()]):
-            with self.subTest(second=second), patch.object(report.requests, 'get', side_effect=[
-                response({'projectDrawers': [project()], 'count': 2}),
-                response({'projectDrawers': second, 'count': 2}),
-            ]):
-                with self.assertRaises(ValueError):
-                    report.fetch_worqcircle_projects()
-
-    def test_http_failure_propagates(self):
-        failed = Mock()
-        failed.raise_for_status.side_effect = requests.HTTPError('unauthorized')
-        with patch.object(report.requests, 'get', return_value=failed):
-            with self.assertRaises(requests.HTTPError):
-                report.fetch_worqcircle_projects()
 
     def test_charter_snapshot_has_unknown_tracker_metrics(self):
         frame = report.build_charter_activity_report({'QAI_DK1001': 'Active'}, {'QAI_DK1001': 'Member'})
